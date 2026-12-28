@@ -1,10 +1,4 @@
-import {
-  MarkdownView,
-  Notice,
-  Plugin,
-  TFile,
-  moment,
-} from 'obsidian';
+import { MarkdownView, Notice, Plugin, TFile, moment } from 'obsidian';
 import format from 'date-fns/format';
 import parse from 'date-fns/parse';
 import {
@@ -24,7 +18,8 @@ function isZh(): boolean {
 }
 
 export default class UpdateTimePlugin extends Plugin {
-  settings: UpdateTimeOnEditSettings;
+  // Assigned by loadSettings() before handlers are registered.
+  settings!: UpdateTimeOnEditSettings;
   private lastActiveFile: TFile | null = null;
   private processing = new Set<string>();
 
@@ -124,9 +119,8 @@ export default class UpdateTimePlugin extends Plugin {
     }
     this._debounceTimer = window.setTimeout(() => {
       this._debounceTimer = null;
-      this.app.workspace.iterateLeaves((leaf) => {
-        const view = leaf.view;
-        if (view instanceof MarkdownView && view.file) {
+      this.forEachMarkdownView((view) => {
+        if (view.file) {
           this.finalizeFileTimestamp(view.file);
         }
       });
@@ -333,19 +327,29 @@ export default class UpdateTimePlugin extends Plugin {
 
   // ─── View Refresh ─────────────────────────────────────────
 
-  /** Force the Live Preview / Reading view to show updated frontmatter immediately. */
+  /**
+   * Redraw the preview of open Markdown views after frontmatter is saved.
+   *
+   * Do not emit metadataCache "changed". The public callback is
+   * `(file: TFile, data: string, cache: CachedMetadata)`, fired only once
+   * Obsidian has indexed the file. Core listeners destructure
+   * `cache.frontmatter` and treat that object as the new index, so a call
+   * with only the TFile throws, and a stand-in cache would clobber the real
+   * one. processFrontMatter has already written the note; Obsidian emits
+   * "changed" itself when it reindexes that write.
+   */
   private refreshFileView(file: TFile) {
-    // 1) Kick the metadata cache so Obsidian knows the file changed
-    // @ts-ignore - trigger is on Events but not in the public API types
-    this.app.metadataCache?.trigger?.('changed', file);
+    this.forEachMarkdownView((view) => {
+      if (view.file !== file) return;
+      view.previewMode.rerender(true);
+    });
+  }
 
-    // 2) Re-render any open editor showing this file
-    this.app.workspace.iterateLeaves((leaf) => {
+  /** Public leaf walk. Workspace.iterateLeaves is not in the API types. */
+  private forEachMarkdownView(visit: (view: MarkdownView) => void) {
+    this.app.workspace.iterateAllLeaves((leaf) => {
       const view = leaf.view;
-      if (view instanceof MarkdownView && view.file === file) {
-        // @ts-ignore - previewMode.rerender exists at runtime but is hidden from public types
-        view.previewMode?.rerender?.(true);
-      }
+      if (view instanceof MarkdownView) visit(view);
     });
   }
 
