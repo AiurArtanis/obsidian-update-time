@@ -1,4 +1,11 @@
-import { MarkdownView, Notice, Plugin, TFile, moment } from 'obsidian';
+import {
+  MarkdownView,
+  Notice,
+  Plugin,
+  TFile,
+  moment,
+  parseYaml,
+} from 'obsidian';
 import format from 'date-fns/format';
 import parse from 'date-fns/parse';
 import {
@@ -22,18 +29,25 @@ export default class UpdateTimePlugin extends Plugin {
   settings!: UpdateTimeOnEditSettings;
   private lastActiveFile: TFile | null = null;
   private processing = new Set<string>();
+  /** mtime recorded after this plugin writes a note, used to ignore the modify event that write causes. */
+  private pluginWriteMtime = new Map<string, number>();
 
-  parseDate(input: number | string): Date | undefined {
-    if (typeof input === 'string') {
-      try {
-        const parsedDate = parse(input, this.settings.dateFormat, new Date());
-        if (isNaN(parsedDate.getTime())) return undefined;
-        return parsedDate;
-      } catch {
-        return undefined;
-      }
+  parseDate(input: unknown): Date | undefined {
+    if (input instanceof Date) {
+      return isNaN(input.getTime()) ? undefined : input;
     }
-    return new Date(input);
+    if (typeof input === 'number') {
+      const parsedNumber = new Date(input);
+      return isNaN(parsedNumber.getTime()) ? undefined : parsedNumber;
+    }
+    if (typeof input !== 'string') return undefined;
+    try {
+      const parsedDate = parse(input, this.settings.dateFormat, new Date());
+      if (isNaN(parsedDate.getTime())) return undefined;
+      return parsedDate;
+    } catch {
+      return undefined;
+    }
   }
 
   formatDate(input: Date): string | number {
@@ -78,6 +92,10 @@ export default class UpdateTimePlugin extends Plugin {
     this.registerEvent(
       this.app.vault.on('modify', (file) => {
         if (!(file instanceof TFile)) return;
+        if (this.consumePluginWrite(file)) {
+          this.log('TRIGGER FROM MODIFY skipped, plugin write');
+          return;
+        }
         this.log('TRIGGER FROM MODIFY');
         this.handleFileModified(file);
       }),
@@ -160,7 +178,8 @@ export default class UpdateTimePlugin extends Plugin {
     try {
       const mDate = new Date();
 
-      await this.app.fileManager.processFrontMatter(
+      const updated = this.formatDate(mDate);
+      await this.writeFrontMatter(
         file,
         (fm) => {
           const createdKey = this.settings.headerCreated;
@@ -170,10 +189,11 @@ export default class UpdateTimePlugin extends Plugin {
           if (this.settings.enableCreateTime) {
             fm[createdKey] = this.formatDate(mDate);
           }
-          fm[updatedKey] = this.formatDate(mDate);
+          fm[updatedKey] = updated;
         },
-        { ctime: file.stat.ctime, mtime: mDate.getTime() },
+        mDate.getTime(),
       );
+      await this.waitForCachedUpdated(file, updated);
       this.refreshFileView(file);
     } catch (e: any) {
       if (e?.name === 'YAMLParseError') {
@@ -195,14 +215,17 @@ export default class UpdateTimePlugin extends Plugin {
     this.processing.add(file.path);
 
     try {
-      await this.app.fileManager.processFrontMatter(
+      const now = new Date();
+      const updated = this.formatDate(now);
+      await this.writeFrontMatter(
         file,
         (fm) => {
           this.log('rename - update updatedKey');
-          fm[this.settings.headerUpdated] = this.formatDate(new Date());
+          fm[this.settings.headerUpdated] = updated;
         },
-        { ctime: file.stat.ctime, mtime: file.stat.mtime },
+        now.getTime(),
       );
+      // metadataCache "changed" is not emitted for renames, so do not wait on it.
       this.refreshFileView(file);
     } catch {
       // silently skip on rename failures
@@ -212,51 +235,38 @@ export default class UpdateTimePlugin extends Plugin {
   }
 
   async handleFileModified(file: TFile) {
-    if (await this.shouldFileBeIgnored(file)) return;
     if (this.processing.has(file.path)) return;
     this.processing.add(file.path);
 
     try {
+      if (await this.shouldFileBeIgnored(file)) return;
+
       const fileMtime = file.stat.mtime;
       const now = Date.now();
       const thresholdMs = this.settings.modifiedThresholdMinutes * 60 * 1000;
 
-      // Read current frontmatter value to decide whether to skip the threshold
-      const metadata = this.app.metadataCache.getFileCache(file);
-      const currentValue = metadata?.frontmatter?.[this.settings.headerUpdated];
-
-      // New file (no property yet) — always write; established file — obey threshold
-      const isNew = !currentValue;
-      if (!isNew && now - fileMtime < thresholdMs) {
-        this.log('modify - skipping, within threshold');
+      // A modify event updates file.stat.mtime to now, so the threshold has to
+      // use the timestamp already stored in the note.
+      const currentValue = await this.readUpdatedValue(file);
+      const currentDate = this.parseDate(currentValue);
+      if (currentDate && now - currentDate.getTime() < thresholdMs) {
+        this.log('modify - skipping, updated is within threshold');
         return;
       }
 
-      await this.app.fileManager.processFrontMatter(
-        file,
-        (fm) => {
-          const createdKey = this.settings.headerCreated;
-          const updatedKey = this.settings.headerUpdated;
+      const newTime = this.formatDate(new Date(fileMtime));
+      await this.writeFrontMatter(file, (fm) => {
+        const createdKey = this.settings.headerCreated;
+        const updatedKey = this.settings.headerUpdated;
 
-          // Always fill created time when missing (like the original plugin does)
-          if (!fm[createdKey] && this.settings.enableCreateTime) {
-            fm[createdKey] = this.formatDate(new Date(file.stat.ctime));
-          }
+        // Always fill created time when missing (like the original plugin does)
+        if (!fm[createdKey] && this.settings.enableCreateTime) {
+          fm[createdKey] = this.formatDate(new Date(file.stat.ctime));
+        }
 
-          const newTime = this.formatDate(new Date(fileMtime));
-
-          if (!fm[updatedKey]) {
-            fm[updatedKey] = newTime;
-            return;
-          }
-
-          const parsed = this.parseDate(fm[updatedKey]);
-          if (!parsed || parsed.getTime() < fileMtime) {
-            fm[updatedKey] = newTime;
-          }
-        },
-        { ctime: file.stat.ctime, mtime: file.stat.mtime },
-      );
+        fm[updatedKey] = newTime;
+      });
+      await this.waitForCachedUpdated(file, newTime);
       this.refreshFileView(file);
     } catch (e: any) {
       if (e?.name === 'YAMLParseError') {
@@ -274,21 +284,35 @@ export default class UpdateTimePlugin extends Plugin {
 
   async finalizeFileTimestamp(file: TFile) {
     if (file.extension !== 'md') return;
-    if (await this.shouldFileBeIgnored(file)) return;
     if (this.processing.has(file.path)) return;
     this.processing.add(file.path);
 
     try {
+      if (await this.shouldFileBeIgnored(file)) return;
+
       const fileMtime = file.stat.mtime;
-      await this.app.fileManager.processFrontMatter(
-        file,
-        (fm) => {
-          const updatedKey = this.settings.headerUpdated;
-          fm[updatedKey] = this.formatDate(new Date(fileMtime));
-          this.log('finalize - overwrote updatedKey');
-        },
-        { ctime: file.stat.ctime, mtime: file.stat.mtime },
-      );
+      const currentValue = await this.readUpdatedValue(file);
+      const currentDate = this.parseDate(currentValue);
+      // A previous write may have stored a newer time than the file mtime.
+      // Leaving the note must not replace that newer value with the old mtime.
+      if (currentDate && currentDate.getTime() > fileMtime) {
+        this.log('finalize - keeping newer updated value');
+        return;
+      }
+
+      const updated = this.formatDate(new Date(fileMtime));
+      if (
+        currentValue !== undefined &&
+        String(currentValue) === String(updated)
+      ) {
+        return;
+      }
+
+      await this.writeFrontMatter(file, (fm) => {
+        fm[this.settings.headerUpdated] = updated;
+        this.log('finalize - overwrote updatedKey');
+      });
+      await this.waitForCachedUpdated(file, updated);
       this.refreshFileView(file);
     } catch {
       // silently skip
@@ -298,15 +322,19 @@ export default class UpdateTimePlugin extends Plugin {
   }
 
   async forceUpdateTimestamp(file: TFile) {
+    if (this.processing.has(file.path)) return;
+    this.processing.add(file.path);
     try {
       const now = new Date();
-      await this.app.fileManager.processFrontMatter(
+      const updated = this.formatDate(now);
+      await this.writeFrontMatter(
         file,
         (fm) => {
-          fm[this.settings.headerUpdated] = this.formatDate(now);
+          fm[this.settings.headerUpdated] = updated;
         },
-        { ctime: file.stat.ctime, mtime: file.stat.mtime },
+        now.getTime(),
       );
+      await this.waitForCachedUpdated(file, updated);
       this.refreshFileView(file);
       new Notice(
         isZh()
@@ -322,6 +350,8 @@ export default class UpdateTimePlugin extends Plugin {
           4000,
         );
       }
+    } finally {
+      this.processing.delete(file.path);
     }
   }
 
@@ -341,7 +371,11 @@ export default class UpdateTimePlugin extends Plugin {
   private refreshFileView(file: TFile) {
     this.forEachMarkdownView((view) => {
       if (view.file !== file) return;
-      view.previewMode.rerender(true);
+      if (view.getMode() === 'preview') {
+        view.previewMode.rerender(true);
+        return;
+      }
+      view.editor.refresh();
     });
   }
 
@@ -350,6 +384,114 @@ export default class UpdateTimePlugin extends Plugin {
     this.app.workspace.iterateAllLeaves((leaf) => {
       const view = leaf.view;
       if (view instanceof MarkdownView) visit(view);
+    });
+  }
+
+  /**
+   * Write frontmatter and advance mtime.
+   *
+   * Passing the previous mtime keeps the editor from seeing a change, and
+   * Obsidian then leaves the metadata cache and Properties view on the old
+   * value. Advancing mtime lets the real indexer emit "changed".
+   */
+  private async writeFrontMatter(
+    file: TFile,
+    mutate: (frontmatter: Record<string, unknown>) => void,
+    mtime = Date.now(),
+  ): Promise<void> {
+    this.beginPluginWrite(file.path);
+    try {
+      await this.app.fileManager.processFrontMatter(file, mutate, {
+        ctime: file.stat.ctime,
+        mtime,
+      });
+      this.pluginWriteMtime.set(file.path, file.stat.mtime);
+    } finally {
+      this.endPluginWrite(file.path);
+    }
+  }
+
+  private pluginWriteDepth = new Map<string, number>();
+
+  private beginPluginWrite(path: string) {
+    this.pluginWriteDepth.set(path, (this.pluginWriteDepth.get(path) ?? 0) + 1);
+  }
+
+  private endPluginWrite(path: string) {
+    const depth = (this.pluginWriteDepth.get(path) ?? 1) - 1;
+    if (depth <= 0) this.pluginWriteDepth.delete(path);
+    else this.pluginWriteDepth.set(path, depth);
+  }
+
+  private consumePluginWrite(file: TFile): boolean {
+    if ((this.pluginWriteDepth.get(file.path) ?? 0) > 0) return true;
+    const written = this.pluginWriteMtime.get(file.path);
+    if (written === undefined) return false;
+    this.pluginWriteMtime.delete(file.path);
+    return written === file.stat.mtime;
+  }
+
+  private parseFrontmatter(content: string): Record<string, unknown> | null {
+    const normalized = content.replace(/^\uFEFF/, '');
+    const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(normalized);
+    if (!match) return null;
+    try {
+      const parsed = parseYaml(match[1]);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return null;
+      }
+      return parsed as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  }
+
+  private async readUpdatedValue(file: TFile): Promise<unknown> {
+    const content = await this.app.vault.read(file);
+    const frontmatter = this.parseFrontmatter(content);
+    if (frontmatter && this.settings.headerUpdated in frontmatter) {
+      return frontmatter[this.settings.headerUpdated];
+    }
+    return this.app.metadataCache.getFileCache(file)?.frontmatter?.[
+      this.settings.headerUpdated
+    ];
+  }
+
+  /** Wait until Obsidian's own indexer publishes the timestamp we just wrote. */
+  private waitForCachedUpdated(
+    file: TFile,
+    expected: string | number,
+  ): Promise<void> {
+    const matches = () => {
+      const value = this.app.metadataCache.getFileCache(file)?.frontmatter?.[
+        this.settings.headerUpdated
+      ];
+      if (value === expected || String(value) === String(expected)) return true;
+      const actualDate = this.parseDate(value);
+      const expectedDate = this.parseDate(expected);
+      return (
+        !!actualDate &&
+        !!expectedDate &&
+        actualDate.getTime() === expectedDate.getTime()
+      );
+    };
+
+    if (matches()) return Promise.resolve();
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        this.app.metadataCache.offref(ref);
+        window.clearTimeout(timer);
+        resolve();
+      };
+      const ref = this.app.metadataCache.on('changed', (changedFile) => {
+        if (changedFile.path === file.path && matches()) finish();
+      });
+      const timer = window.setTimeout(finish, 2000);
+      if (matches()) finish();
     });
   }
 
@@ -389,6 +531,8 @@ export default class UpdateTimePlugin extends Plugin {
   // ─── Lifecycle ────────────────────────────────────────────
 
   onunload() {
+    this.pluginWriteMtime.clear();
+    this.pluginWriteDepth.clear();
     this.log('unloading Update Time plugin');
   }
 

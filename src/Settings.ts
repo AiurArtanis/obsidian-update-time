@@ -32,8 +32,8 @@ const T = {
     isZh() ? '修改检测阈值（分钟）' : 'Modification threshold (minutes)',
   thresholdMinutesDesc: () =>
     isZh()
-      ? '文件的系统修改时间必须早于当前时间超过此阈值，才会更新 frontmatter。防止编辑频繁时反复写入'
-      : 'The file system modification time must be older than now by this many minutes before updating frontmatter. Prevents excessive writes during active editing.',
+      ? '已写入的修改时间若仍在此阈值以内，编辑时不再重复更新。离开笔记时仍会写入当前修改时间。'
+      : 'While the stored updated time is newer than this threshold, edits do not rewrite it. Leaving the note still writes the current modification time.',
   updatedSection: () => (isZh() ? '修改时间' : 'Updated at'),
   updatedName: () => (isZh() ? '修改时间属性名' : 'Front matter updated name'),
   updatedNameDesc: () =>
@@ -60,7 +60,8 @@ const T = {
       : 'Any file updated in this folder will not trigger an updated and created update.',
   excludeCreatedFolder: () =>
     isZh()
-      ? '排除文件夹（仅创建时间）' : 'Folder(s) to exclude for created property',
+      ? '排除文件夹（仅创建时间）'
+      : 'Folder(s) to exclude for created property',
   excludeCreatedFolderDesc: () =>
     isZh()
       ? '此文件夹下的文件不会触发创建时间写入'
@@ -68,9 +69,7 @@ const T = {
   addFolder: () => (isZh() ? '添加文件夹' : 'Add folder'),
   remove: () => (isZh() ? '移除' : 'Remove'),
   dateFnsDoc: () =>
-    isZh()
-      ? '参考 date-fns 文档'
-      : 'Check date-fns documentation',
+    isZh() ? '参考 date-fns 文档' : 'Check date-fns documentation',
   currentPreview: () => (isZh() ? '当前预览' : 'Currently'),
   obsidianDefault: () =>
     isZh()

@@ -30,7 +30,7 @@ Add `AiurArtanis/obsidian-update-time` via the [BRAT](https://github.com/TfTHack
 |-------|---------------------|
 | File **created** | `created` ← file ctime; `updated` ← now |
 | File **renamed / moved** | `updated` ← now |
-| File **modified** (vault detect) | `updated` ← file mtime, **only if** mtime is older than the threshold (default 5 min before now) |
+| File **modified** (vault detect) | `updated` ← file mtime, **only if** the stored `updated` value is older than the threshold (default 5 min) |
 | **Switch away** from a file | `updated` ← file mtime (overwrite) |
 | **Command** "Update current file modification time" | `updated` ← now |
 
@@ -40,7 +40,7 @@ Add `AiurArtanis/obsidian-update-time` via the [BRAT](https://github.com/TfTHack
 |---------|---------|-------------|
 | Date format | `yyyy-MM-dd'T'HH:mm` | `date-fns` format string |
 | Enable number property type | off | Use numeric values (Unix timestamps) instead of strings |
-| Modification threshold (min) | 5 | File mtime must be older than now by this many minutes before auto-updating |
+| Modification threshold (min) | 5 | Stored `updated` time must be older than now by this many minutes before an edit rewrites it |
 | Updated property name | `updated` | Front matter key for modification time |
 | Enable created time | on | Auto-write `created` when missing |
 | Created property name | `created` | Front matter key for creation time |
