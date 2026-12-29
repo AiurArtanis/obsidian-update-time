@@ -32,8 +32,8 @@ const T = {
     isZh() ? '修改检测阈值（分钟）' : 'Modification threshold (minutes)',
   thresholdMinutesDesc: () =>
     isZh()
-      ? '已写入的修改时间若仍在此阈值以内，编辑时不再重复更新。离开笔记时仍会写入当前修改时间。'
-      : 'While the stored updated time is newer than this threshold, edits do not rewrite it. Leaving the note still writes the current modification time.',
+      ? '距上次记录未满指定分钟数时，编辑不会重复更新时间。切换标签时会补记最后一次编辑。'
+      : 'Wait this many minutes between timestamp updates while editing. Switching tabs records the last edit.',
   updatedSection: () => (isZh() ? '修改时间' : 'Updated at'),
   updatedName: () => (isZh() ? '修改时间属性名' : 'Front matter updated name'),
   updatedNameDesc: () =>
@@ -45,27 +45,27 @@ const T = {
     isZh() ? '启用创建时间写入' : 'Enable the created front matter key update',
   enableCreatedDesc: () =>
     isZh()
-      ? '文件没有创建时间属性时自动写入当前时间'
-      : 'Currently, it is set to now if not present',
+      ? '新建和复制笔记时写入当前时间。编辑已有笔记时，只补写缺失的创建时间。'
+      : 'Set the creation time to now for new notes and copies. On edits, fill it in only if missing.',
   createdName: () => (isZh() ? '创建时间属性名' : 'Front matter created name'),
   createdNameDesc: () =>
     isZh()
       ? 'frontmatter YAML 中记录创建时间的键名'
       : 'The key in the front matter YAML for the creation time.',
   excludeAllFolder: () =>
-    isZh() ? '排除文件夹（所有更新）' : 'Folder to exclude of all updates',
+    isZh() ? '排除文件夹（所有更新）' : 'Exclude folders from all updates',
   excludeAllFolderDesc: () =>
     isZh()
-      ? '此文件夹下的文件不会触发任何创建/修改时间更新'
-      : 'Any file updated in this folder will not trigger an updated and created update.',
+      ? '排除这些文件夹及其子文件夹，手动更新命令也会停用。'
+      : 'Skip these folders and their subfolders, including for the manual command.',
   excludeCreatedFolder: () =>
     isZh()
       ? '排除文件夹（仅创建时间）'
-      : 'Folder(s) to exclude for created property',
+      : 'Exclude folders from creation time updates',
   excludeCreatedFolderDesc: () =>
     isZh()
-      ? '此文件夹下的文件不会触发创建时间写入'
-      : 'Any file updated in this folder will not trigger a created update.',
+      ? '保留这些文件夹及其子文件夹中笔记的创建时间，仍更新修改时间。'
+      : 'Keep the creation time unchanged for notes in these folders and their subfolders.',
   addFolder: () => (isZh() ? '添加文件夹' : 'Add folder'),
   remove: () => (isZh() ? '移除' : 'Remove'),
   dateFnsDoc: () =>
@@ -313,7 +313,8 @@ export class UpdateTimeOnEditSettingsTab extends PluginSettingTab {
         cb.setTooltip(T.addFolder());
         cb.onClick(async () => {
           if (!searchInput) return;
-          const newFolder = searchInput.getValue();
+          const newFolder = searchInput.getValue().trim();
+          if (!newFolder) return;
           await setValue([...currentList, newFolder].filter(onlyUniqueArray));
           await this.saveSettings();
           searchInput.setValue('');
