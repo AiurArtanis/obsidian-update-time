@@ -1,10 +1,4 @@
-import {
-  MarkdownView,
-  Notice,
-  Plugin,
-  TFile,
-  moment,
-} from 'obsidian';
+import { MarkdownView, Notice, Plugin, TFile } from 'obsidian';
 import format from 'date-fns/format';
 import parse from 'date-fns/parse';
 import {
@@ -12,7 +6,12 @@ import {
   UpdateTimeOnEditSettings,
   UpdateTimeOnEditSettingsTab,
 } from './Settings';
-import { isTFile } from './utils';
+
+type UpdateReason = 'create' | 'rename' | 'modify' | 'finalize' | 'command';
+
+// processFrontMatter may reserialize even an unchanged object, losing YAML
+// comments. Its public contract propagates callback errors before saving.
+const SKIP_WRITE = new Error('No frontmatter update needed');
 
 function isZh(): boolean {
   try {
@@ -24,21 +23,33 @@ function isZh(): boolean {
 }
 
 export default class UpdateTimePlugin extends Plugin {
-  settings: UpdateTimeOnEditSettings;
+  // Assigned by loadSettings() before handlers are registered.
+  settings!: UpdateTimeOnEditSettings;
   private lastActiveFile: TFile | null = null;
-  private processing = new Set<string>();
+  private stopped = false;
+  private pending = new WeakMap<TFile, Promise<void>>();
+  private pluginWriteMtime = new WeakMap<TFile, number>();
+  private cancelRefresh = new Map<TFile, () => void>();
 
-  parseDate(input: number | string): Date | undefined {
-    if (typeof input === 'string') {
-      try {
-        const parsedDate = parse(input, this.settings.dateFormat, new Date());
-        if (isNaN(parsedDate.getTime())) return undefined;
-        return parsedDate;
-      } catch {
-        return undefined;
-      }
+  parseDate(input: unknown): Date | undefined {
+    if (input instanceof Date) {
+      return isNaN(input.getTime()) ? undefined : input;
     }
-    return new Date(input);
+    if (typeof input !== 'string' && typeof input !== 'number')
+      return undefined;
+    try {
+      // Numeric properties retain their configured date-fns units (t vs T)
+      // and can also be compact calendar dates such as yyyyMMddHHmm.
+      const parsed = parse(String(input), this.settings.dateFormat, new Date());
+      if (!isNaN(parsed.getTime())) return parsed;
+    } catch {
+      return undefined;
+    }
+    if (typeof input === 'number') {
+      const legacy = new Date(input);
+      if (!isNaN(legacy.getTime())) return legacy;
+    }
+    return undefined;
   }
 
   formatDate(input: Date): string | number {
@@ -50,7 +61,9 @@ export default class UpdateTimePlugin extends Plugin {
   }
 
   async onload() {
+    this.stopped = false;
     await this.loadSettings();
+    if (this.stopped) return;
     this.setupEventHandlers();
     this.addSettingTab(new UpdateTimeOnEditSettingsTab(this.app, this));
     this.addCommands();
@@ -61,14 +74,16 @@ export default class UpdateTimePlugin extends Plugin {
   private _debounceTimer: number | null = null;
 
   setupEventHandlers() {
-    // File created — immediately set created + updated (on a short delay so metadata cache is ready)
-    this.registerEvent(
-      this.app.vault.on('create', (file) => {
-        if (!(file instanceof TFile)) return;
-        this.log('TRIGGER FROM CREATE');
-        this.handleFileCreated(file);
-      }),
-    );
+    // Vault replays "create" for existing notes during startup. Never reset
+    // those notes as if they were newly duplicated files.
+    this.app.workspace.onLayoutReady(() => {
+      if (this.stopped) return;
+      this.registerEvent(
+        this.app.vault.on('create', (file) => {
+          if (file instanceof TFile) this.handleFileCreated(file);
+        }),
+      );
+    });
 
     // File renamed/moved — update the updated time
     this.registerEvent(
@@ -83,6 +98,12 @@ export default class UpdateTimePlugin extends Plugin {
     this.registerEvent(
       this.app.vault.on('modify', (file) => {
         if (!(file instanceof TFile)) return;
+        const expected = this.pluginWriteMtime.get(file);
+        this.pluginWriteMtime.delete(file);
+        if (expected === file.stat.mtime) {
+          this.log('TRIGGER FROM MODIFY skipped, plugin write');
+          return;
+        }
         this.log('TRIGGER FROM MODIFY');
         this.handleFileModified(file);
       }),
@@ -124,12 +145,11 @@ export default class UpdateTimePlugin extends Plugin {
     }
     this._debounceTimer = window.setTimeout(() => {
       this._debounceTimer = null;
-      this.app.workspace.iterateLeaves((leaf) => {
-        const view = leaf.view;
-        if (view instanceof MarkdownView && view.file) {
-          this.finalizeFileTimestamp(view.file);
-        }
+      const files = new Set<TFile>();
+      this.forEachMarkdownView((view) => {
+        if (view.file) files.add(view.file);
       });
+      files.forEach((file) => this.finalizeFileTimestamp(file));
     }, 500);
   }
 
@@ -143,7 +163,7 @@ export default class UpdateTimePlugin extends Plugin {
         : 'Update current file modification time',
       checkCallback: (checking) => {
         const file = this.app.workspace.getActiveFile();
-        if (file && file.extension === 'md') {
+        if (file && !this.isExcluded(file)) {
           if (!checking) this.forceUpdateTimestamp(file);
           return true;
         }
@@ -155,216 +175,263 @@ export default class UpdateTimePlugin extends Plugin {
   // ─── Handlers ─────────────────────────────────────────────
 
   async handleFileCreated(file: TFile) {
-    // The metadata cache may not be ready yet for a brand new file.
-    // Delay so that processFrontMatter sees the file in a settled state.
+    // Allow the new file to settle before processing its frontmatter.
     await sleep(500);
+    return this.queueUpdate(file, 'create');
+  }
 
-    if (await this.shouldFileBeIgnored(file)) return;
-    if (this.processing.has(file.path)) return;
-    this.processing.add(file.path);
+  handleFileRenamed(file: TFile) {
+    return this.queueUpdate(file, 'rename');
+  }
 
+  handleFileModified(file: TFile) {
+    return this.queueUpdate(file, 'modify');
+  }
+
+  finalizeFileTimestamp(file: TFile) {
+    return this.queueUpdate(file, 'finalize');
+  }
+
+  forceUpdateTimestamp(file: TFile) {
+    return this.queueUpdate(file, 'command');
+  }
+
+  // Serialize writes by file identity. A rename changes the path, and a
+  // manual command or a final edit can arrive before the previous write ends.
+  private async queueUpdate(file: TFile, reason: UpdateReason): Promise<void> {
+    if (this.stopped || file.extension !== 'md') return;
+    const previous = this.pending.get(file) ?? Promise.resolve();
+    const next = previous
+      .then(() => this.updateTimestamp(file, reason))
+      .catch((error) => {
+        if (this.stopped) return;
+        if (error?.name === 'YAMLParseError') {
+          if (reason === 'finalize' || reason === 'rename') return;
+          new Notice(
+            isZh()
+              ? `更新失败 — 文件 frontmatter 格式错误: ${file.path}`
+              : `Update failed — malformed frontmatter: ${file.path}`,
+            4000,
+          );
+        } else {
+          this.log('Timestamp update failed', error);
+          if (reason === 'command') {
+            new Notice(
+              isZh()
+                ? '修改时间更新失败'
+                : 'Could not update modification time',
+            );
+          }
+        }
+      });
+    this.pending.set(file, next);
     try {
-      const mDate = new Date();
+      await next;
+    } finally {
+      if (this.pending.get(file) === next) this.pending.delete(file);
+    }
+  }
 
+  private async updateTimestamp(file: TFile, reason: UpdateReason) {
+    if (this.stopped || this.isExcluded(file)) return;
+    if (
+      reason !== 'command' &&
+      !(await this.app.vault.cachedRead(file)).trim()
+    ) {
+      return;
+    }
+    if (
+      this.stopped ||
+      this.app.vault.getAbstractFileByPath(file.path) !== file
+    ) {
+      return;
+    }
+
+    const { ctime, mtime } = file.stat;
+    const now = Date.now();
+    const automatic = reason === 'modify' || reason === 'finalize';
+    // A different mtime is required for reindexing. Use the next millisecond
+    // for an existing edit, so reopening an old note cannot promote it to today.
+    const writeTime = automatic || now === mtime ? mtime + 1 : now;
+    const updated = this.formatDate(new Date(writeTime));
+    const {
+      headerCreated,
+      headerUpdated,
+      modifiedThresholdMinutes,
+    } = this.settings;
+    let alreadyCurrent = false;
+    try {
       await this.app.fileManager.processFrontMatter(
         file,
         (fm) => {
-          const createdKey = this.settings.headerCreated;
-          const updatedKey = this.settings.headerUpdated;
-
-          // Always overwrite: new file or duplicated/copied → both times = now
-          if (this.settings.enableCreateTime) {
-            fm[createdKey] = this.formatDate(mDate);
+          if (
+            this.stopped ||
+            this.isExcluded(file) ||
+            this.app.vault.getAbstractFileByPath(file.path) !== file
+          ) {
+            throw SKIP_WRITE;
           }
-          fm[updatedKey] = this.formatDate(mDate);
+          // Compare against the actual, locked frontmatter. A separate read or
+          // the metadata cache can already be stale by the time this runs.
+          if (automatic) {
+            // Another edit won the race for the file. Its own modify event is
+            // queued, so do not give it the previous event's write options.
+            if (file.stat.mtime !== mtime) throw SKIP_WRITE;
+            const value = fm[headerUpdated];
+            const stored = this.parseDate(value);
+            if (stored && stored.getTime() >= mtime) throw SKIP_WRITE;
+            if (
+              reason === 'modify' &&
+              stored &&
+              now - stored.getTime() < modifiedThresholdMinutes * 60000
+            ) {
+              throw SKIP_WRITE;
+            }
+            if (String(value) === String(this.formatDate(new Date(mtime)))) {
+              throw SKIP_WRITE;
+            }
+          }
+
+          let created: string | number | undefined;
+          if (
+            this.settings.enableCreateTime &&
+            !this.inFolders(file, this.settings.ignoreCreatedFolder)
+          ) {
+            if (reason === 'create') {
+              // A new copy gets its own creation time.
+              created = updated;
+            } else if (
+              reason === 'modify' &&
+              (fm[headerCreated] == null || fm[headerCreated] === '')
+            ) {
+              created = this.formatDate(new Date(ctime));
+            }
+          }
+          if (
+            fm[headerUpdated] === updated &&
+            (created === undefined || fm[headerCreated] === created)
+          ) {
+            alreadyCurrent = true;
+            throw SKIP_WRITE;
+          }
+          if (created !== undefined) fm[headerCreated] = created;
+          fm[headerUpdated] = updated;
+          // Some adapters deliver the modify event before the promise resolves.
+          this.pluginWriteMtime.set(file, writeTime);
         },
-        { ctime: file.stat.ctime, mtime: mDate.getTime() },
+        { ctime, mtime: writeTime },
       );
-      this.refreshFileView(file);
-    } catch (e: any) {
-      if (e?.name === 'YAMLParseError') {
-        new Notice(
-          isZh()
-            ? `更新失败 — 文件 frontmatter 格式错误: ${file.path}`
-            : `Update failed — malformed frontmatter: ${file.path}`,
-          4000,
-        );
+    } catch (error) {
+      if (error !== SKIP_WRITE) {
+        this.pluginWriteMtime.delete(file);
+        throw error;
       }
-    } finally {
-      this.processing.delete(file.path);
+      if (!alreadyCurrent || reason !== 'command') return;
     }
-  }
+    if (this.stopped) return;
 
-  async handleFileRenamed(file: TFile) {
-    if (await this.shouldFileBeIgnored(file)) return;
-    if (this.processing.has(file.path)) return;
-    this.processing.add(file.path);
-
-    try {
-      await this.app.fileManager.processFrontMatter(
-        file,
-        (fm) => {
-          this.log('rename - update updatedKey');
-          fm[this.settings.headerUpdated] = this.formatDate(new Date());
-        },
-        { ctime: file.stat.ctime, mtime: file.stat.mtime },
-      );
-      this.refreshFileView(file);
-    } catch {
-      // silently skip on rename failures
-    } finally {
-      this.processing.delete(file.path);
-    }
-  }
-
-  async handleFileModified(file: TFile) {
-    if (await this.shouldFileBeIgnored(file)) return;
-    if (this.processing.has(file.path)) return;
-    this.processing.add(file.path);
-
-    try {
-      const fileMtime = file.stat.mtime;
-      const now = Date.now();
-      const thresholdMs = this.settings.modifiedThresholdMinutes * 60 * 1000;
-
-      // Read current frontmatter value to decide whether to skip the threshold
-      const metadata = this.app.metadataCache.getFileCache(file);
-      const currentValue = metadata?.frontmatter?.[this.settings.headerUpdated];
-
-      // New file (no property yet) — always write; established file — obey threshold
-      const isNew = !currentValue;
-      if (!isNew && now - fileMtime < thresholdMs) {
-        this.log('modify - skipping, within threshold');
-        return;
-      }
-
-      await this.app.fileManager.processFrontMatter(
-        file,
-        (fm) => {
-          const createdKey = this.settings.headerCreated;
-          const updatedKey = this.settings.headerUpdated;
-
-          // Always fill created time when missing (like the original plugin does)
-          if (!fm[createdKey] && this.settings.enableCreateTime) {
-            fm[createdKey] = this.formatDate(new Date(file.stat.ctime));
-          }
-
-          const newTime = this.formatDate(new Date(fileMtime));
-
-          if (!fm[updatedKey]) {
-            fm[updatedKey] = newTime;
-            return;
-          }
-
-          const parsed = this.parseDate(fm[updatedKey]);
-          if (!parsed || parsed.getTime() < fileMtime) {
-            fm[updatedKey] = newTime;
-          }
-        },
-        { ctime: file.stat.ctime, mtime: file.stat.mtime },
-      );
-      this.refreshFileView(file);
-    } catch (e: any) {
-      if (e?.name === 'YAMLParseError') {
-        new Notice(
-          isZh()
-            ? `更新失败 — 文件 frontmatter 格式错误: ${file.path}`
-            : `Update failed — malformed frontmatter: ${file.path}`,
-          4000,
-        );
-      }
-    } finally {
-      this.processing.delete(file.path);
-    }
-  }
-
-  async finalizeFileTimestamp(file: TFile) {
-    if (file.extension !== 'md') return;
-    if (await this.shouldFileBeIgnored(file)) return;
-    if (this.processing.has(file.path)) return;
-    this.processing.add(file.path);
-
-    try {
-      const fileMtime = file.stat.mtime;
-      await this.app.fileManager.processFrontMatter(
-        file,
-        (fm) => {
-          const updatedKey = this.settings.headerUpdated;
-          fm[updatedKey] = this.formatDate(new Date(fileMtime));
-          this.log('finalize - overwrote updatedKey');
-        },
-        { ctime: file.stat.ctime, mtime: file.stat.mtime },
-      );
-      this.refreshFileView(file);
-    } catch {
-      // silently skip
-    } finally {
-      this.processing.delete(file.path);
-    }
-  }
-
-  async forceUpdateTimestamp(file: TFile) {
-    try {
-      const now = new Date();
-      await this.app.fileManager.processFrontMatter(
-        file,
-        (fm) => {
-          fm[this.settings.headerUpdated] = this.formatDate(now);
-        },
-        { ctime: file.stat.ctime, mtime: file.stat.mtime },
-      );
-      this.refreshFileView(file);
+    // Waiting for indexing must not block subsequent edits or commands.
+    this.refreshWhenIndexed(file, updated);
+    if (reason === 'command') {
       new Notice(
         isZh()
           ? `已更新修改时间: ${file.basename}`
           : `Updated modification time: ${file.basename}`,
       );
-    } catch (e: any) {
-      if (e?.name === 'YAMLParseError') {
-        new Notice(
-          isZh()
-            ? `更新失败 — frontmatter 格式错误`
-            : `Update failed — malformed frontmatter`,
-          4000,
-        );
-      }
     }
   }
 
   // ─── View Refresh ─────────────────────────────────────────
 
-  /** Force the Live Preview / Reading view to show updated frontmatter immediately. */
+  /**
+   * Redraw the preview of open Markdown views after frontmatter is saved.
+   *
+   * Do not emit metadataCache "changed". The public callback is
+   * `(file: TFile, data: string, cache: CachedMetadata)`, fired only once
+   * Obsidian has indexed the file. Core listeners destructure
+   * `cache.frontmatter` and treat that object as the new index, so a call
+   * with only the TFile throws, and a stand-in cache would clobber the real
+   * one. processFrontMatter has already written the note; Obsidian emits
+   * "changed" itself when it reindexes that write.
+   */
   private refreshFileView(file: TFile) {
-    // 1) Kick the metadata cache so Obsidian knows the file changed
-    // @ts-ignore - trigger is on Events but not in the public API types
-    this.app.metadataCache?.trigger?.('changed', file);
-
-    // 2) Re-render any open editor showing this file
-    this.app.workspace.iterateLeaves((leaf) => {
-      const view = leaf.view;
-      if (view instanceof MarkdownView && view.file === file) {
-        // @ts-ignore - previewMode.rerender exists at runtime but is hidden from public types
-        view.previewMode?.rerender?.(true);
+    this.forEachMarkdownView((view) => {
+      if (view.file !== file) return;
+      if (view.getMode() === 'preview') {
+        view.previewMode.rerender(true);
+        return;
       }
+      view.editor.refresh();
     });
+  }
+
+  /** Public leaf walk. Workspace.iterateLeaves is not in the API types. */
+  private forEachMarkdownView(visit: (view: MarkdownView) => void) {
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      const view = leaf.view;
+      if (view instanceof MarkdownView) visit(view);
+    });
+  }
+
+  /** Refresh only open views, with at most one pending callback per file. */
+  private refreshWhenIndexed(file: TFile, expected: string | number) {
+    this.cancelRefresh.get(file)?.();
+    const open = this.app.workspace
+      .getLeavesOfType('markdown')
+      .some(({ view }) => view instanceof MarkdownView && view.file === file);
+    if (!open) return;
+
+    const matches = () => {
+      const value = this.app.metadataCache.getFileCache(file)?.frontmatter?.[
+        this.settings.headerUpdated
+      ];
+      if (value === expected || String(value) === String(expected)) return true;
+      const actualDate = this.parseDate(value);
+      const expectedDate = this.parseDate(expected);
+      return (
+        !!actualDate &&
+        !!expectedDate &&
+        actualDate.getTime() === expectedDate.getTime()
+      );
+    };
+
+    if (matches()) return this.refreshFileView(file);
+
+    const cancel = () => {
+      this.app.metadataCache.offref(ref);
+      window.clearTimeout(timer);
+      this.cancelRefresh.delete(file);
+    };
+    const finish = () => {
+      cancel();
+      if (!this.stopped) this.refreshFileView(file);
+    };
+    const ref = this.app.metadataCache.on('changed', (changedFile) => {
+      if (changedFile === file && matches()) finish();
+    });
+    const timer = window.setTimeout(finish, 2000);
+    this.cancelRefresh.set(file, cancel);
   }
 
   // ─── Helpers ──────────────────────────────────────────────
 
-  async shouldFileBeIgnored(file: TFile): Promise<boolean> {
-    if (!file.path) return true;
-    if (file.extension !== 'md') return true;
-    // Canvas files use "Canvas.md" — skip to avoid breaking them
-    if (file.basename === 'Canvas') return true;
+  private isExcluded(file: TFile): boolean {
+    return (
+      !file.path ||
+      file.extension !== 'md' ||
+      file.basename === 'Canvas' ||
+      this.inFolders(file, this.getIgnoreFolders()) ||
+      this.isExcalidrawFile(file)
+    );
+  }
 
-    const fileContent = await this.app.vault.read(file);
-    if (fileContent.trim().length === 0) return true;
-
-    if (this.isExcalidrawFile(file)) return true;
-
-    const ignores = this.getIgnoreFolders();
-    if (!ignores || ignores.length === 0) return false;
-    return ignores.some((item) => file.path.startsWith(item));
+  private inFolders(file: TFile, folders: string[] = []): boolean {
+    return folders.some((folder) => {
+      const path = folder.replace(/\/+$/, '');
+      return (
+        folder === '/' || (path !== '' && file.path.startsWith(path + '/'))
+      );
+    });
   }
 
   getIgnoreFolders(): string[] {
@@ -385,6 +452,9 @@ export default class UpdateTimePlugin extends Plugin {
   // ─── Lifecycle ────────────────────────────────────────────
 
   onunload() {
+    this.stopped = true;
+    if (this._debounceTimer !== null) window.clearTimeout(this._debounceTimer);
+    this.cancelRefresh.forEach((cancel) => cancel());
     this.log('unloading Update Time plugin');
   }
 
